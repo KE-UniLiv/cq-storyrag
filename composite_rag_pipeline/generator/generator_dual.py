@@ -279,9 +279,23 @@ def _call_gemini(model: str, prompt: str) -> str:
     api_key = os.getenv("GOOGLE_API_KEY")
     if not api_key:
         raise RuntimeError("Gemini provider selected but GOOGLE_API_KEY is not set.")
-    client = genai.Client(api_key=api_key)
-    r = client.models.generate_content(model=model, contents=prompt)
-    return (getattr(r, "text", None) or "").strip()
+    # Timeout and retries matter when the app serves visitors: one 429/503 shouldn't end a story.
+    from google.genai import types  # type: ignore
+    timeout_ms = int(float(os.getenv("GEMINI_TIMEOUT_S", "90")) * 1000)
+    attempts = max(1, int(os.getenv("GEMINI_MAX_ATTEMPTS", "3")))
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
+    for attempt in range(1, attempts + 1):
+        try:
+            r = client.models.generate_content(model=model, contents=prompt)
+            return (getattr(r, "text", None) or "").strip()
+        except Exception as e:
+            msg = str(e).upper()
+            transient = any(k in msg for k in ("429", "500", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED",
+                                                "DEADLINE", "TIMEOUT", "TIMED OUT", "OVERLOADED"))
+            if attempt >= attempts or not transient:
+                raise
+            time.sleep(min(20, 2 ** attempt))
+    return ""
 
 def llm_generate(provider: str, model: str, prompt: str, ollama_num_ctx: Optional[int] = None) -> str:
     provider = (provider or "").lower()
@@ -808,7 +822,7 @@ def prompt_hash(prompt: str, extra: Dict[str, Any] | None = None) -> str:
 
 def git_commit_short() -> str | None:
     try:
-        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"]).decode().strip()
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
     except Exception:
         return None
 

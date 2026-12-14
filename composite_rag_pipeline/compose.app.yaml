@@ -1,0 +1,18 @@
+# CQ StoryRAG on a lab server:
+#   cp .env.example .env    # then set GOOGLE_API_KEY and anything else you want to change
+#   docker compose -f compose.app.yaml up -d --build
+services:
+  storyrag:
+    build: .
+    image: cq-storyrag:latest
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Bound to localhost: put the lab's reverse proxy (nginx, Caddy, Traefik) in front.
+      # Use "8765:8765" instead to expose it directly on the server's network.
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - storyrag-data:/data
+
+volumes:
+  storyrag-data:

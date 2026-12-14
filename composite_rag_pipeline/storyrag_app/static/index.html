@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CQ StoryRAG: stories of Live Aid 1985</title>
+  <meta name="description" content="Persona-conditioned, narrated stories about Live Aid 1985, planned by competency questions and grounded in a knowledge graph.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23d4242c'/%3E%3C/svg%3E">
+  <link rel="preload" href="static/fonts/archivo-latin-wdth-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="static/app.css">
+</head>
+<body>
+  <header class="masthead">
+    <a class="wordmark" href="./" data-nav>CQ StoryRAG</a>
+    <p class="tagline">Stories of Live Aid 1985, planned by competency questions and grounded in a knowledge graph.</p>
+    <nav class="masthead-links" aria-label="About">
+      <button type="button" class="link-btn" id="open-how">How it works</button>
+      <a class="link-btn" href="api/docs" target="_blank" rel="noopener">API</a>
+    </nav>
+  </header>
+
+  <main>
+    <!-- Compose: the request is a sentence with two choices in it -->
+    <section id="compose-view" class="compose-view">
+      <form id="composer" class="composer" autocomplete="off">
+        <h1 class="visually-hidden">Write a story about Live Aid</h1>
+        <p class="sentence">
+          <span>A</span>
+          <select id="length" class="word" aria-label="Story length"></select>
+          <span>story of Live Aid, told for</span>
+          <select id="persona" class="word" aria-label="Who the story is for"></select>
+        </p>
+        <p id="persona-note" class="persona-note"></p>
+
+        <div class="composer-actions">
+          <button type="submit" class="btn btn-primary" id="write">Write the story</button>
+          <button type="button" class="btn btn-quiet" id="surprise">Surprise me</button>
+        </div>
+        <p id="compose-msg" class="compose-msg" role="status"></p>
+
+        <details class="research" id="research">
+          <summary>Research settings</summary>
+          <div class="research-grid">
+            <fieldset class="field">
+              <legend>Evidence for each beat</legend>
+              <label class="radio"><input type="radio" name="variant" value="cq_graph" checked> Question answers plus nearby graph facts</label>
+              <label class="radio"><input type="radio" name="variant" value="cq_only"> Question answers only</label>
+            </fieldset>
+            <label class="field" id="hops-field">Graph hops
+              <select id="hops"><option value="1">1</option><option value="2" selected>2</option></select>
+            </label>
+            <label class="field">Plan seed
+              <input id="seed" type="number" min="0" inputmode="numeric" placeholder="Random">
+            </label>
+            <label class="field">Model
+              <select id="model"></select>
+            </label>
+            <label class="field" id="prosody-field" hidden>Intonation
+              <select id="prosody-mode">
+                <option value="rules">Rules (instant)</option>
+                <option value="llm">Marked up by the model</option>
+              </select>
+            </label>
+          </div>
+          <p class="research-note">The seed decides which competency questions the plan picks. The same seed and settings give the same plan.</p>
+        </details>
+      </form>
+
+      <section class="shelf" aria-labelledby="featured-h">
+        <h2 id="featured-h">Ready to play</h2>
+        <p class="shelf-note">Written earlier, so they open instantly.</p>
+        <ul id="featured" class="story-list"></ul>
+      </section>
+
+      <section class="shelf" id="recent-shelf" aria-labelledby="recent-h" hidden>
+        <h2 id="recent-h">Recently written</h2>
+        <ul id="recent" class="story-list"></ul>
+      </section>
+    </section>
+
+    <!-- Story: running order on the left, beats on the right -->
+    <section id="story-view" class="story-view" hidden>
+      <div class="story-bar">
+        <a class="back" href="./" data-nav>New story</a>
+        <p id="story-summary" class="story-summary"></p>
+        <p id="story-msg" class="story-msg" role="status"></p>
+        <div class="story-tools">
+          <button type="button" class="btn btn-quiet btn-small" id="cancel" hidden>Stop writing</button>
+          <button type="button" class="btn btn-quiet btn-small" id="fresh-top" title="Same reader and length, new questions">Fresh set</button>
+          <button type="button" class="btn btn-quiet btn-small" id="copy-link">Copy link</button>
+          <a class="btn btn-quiet btn-small" id="dl-md" download>Markdown</a>
+          <a class="btn btn-quiet btn-small" id="dl-ssml" download>SSML</a>
+        </div>
+      </div>
+
+      <div class="story-layout">
+        <aside class="rail" aria-label="Running order">
+          <div id="progress" class="progress" hidden>
+            <ol class="steps">
+              <li data-step="plan">Plan questions</li>
+              <li data-step="retrieve">Query the graph</li>
+              <li data-step="write">Write beats</li>
+            </ol>
+            <p id="progress-msg" class="progress-msg" role="status"></p>
+          </div>
+          <h2 class="rail-h">Running order</h2>
+          <ol id="running-order" class="running-order"></ol>
+        </aside>
+        <div class="story-main">
+          <article id="beats" class="beats"></article>
+          <section id="story-end" class="story-end" aria-labelledby="end-h" hidden>
+            <h2 id="end-h">End of the story</h2>
+            <p id="end-note" class="end-note"></p>
+            <div class="end-actions">
+              <button type="button" class="btn btn-primary" id="fresh">Fresh set of questions</button>
+              <button type="button" class="btn btn-quiet" id="again">Hear it again</button>
+              <a class="btn btn-quiet" href="./" data-nav id="change">Change reader or length</a>
+            </div>
+          </section>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="player" id="player" hidden>
+    <div class="player-main">
+      <button type="button" id="prev" class="skip" aria-label="Previous beat" title="Previous beat (←)" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h2.2v12H6zM9.6 12 18 18V6z"/></svg>
+      </button>
+      <button type="button" id="play" class="play" aria-label="Play narration" title="Play or pause (Space)" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true" class="i-play"><path d="M8 5.5v13l11-6.5z"/></svg>
+        <svg viewBox="0 0 24 24" aria-hidden="true" class="i-pause"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>
+      </button>
+      <button type="button" id="next" class="skip" aria-label="Next beat" title="Next beat (→)" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.8 6H18v12h-2.2zM6 18l8.4-6L6 6z"/></svg>
+      </button>
+      <div class="now">
+        <span class="on-air" aria-hidden="true"></span>
+        <span id="now-beat">Narration</span>
+        <span id="now-seg" class="now-seg"></span>
+      </div>
+    </div>
+    <div class="player-opts">
+      <label class="toggle"><input type="checkbox" id="autoplay" checked> Read as it's written</label>
+      <label class="toggle"><input type="checkbox" id="prosody-on" checked> Expressive intonation</label>
+      <label class="toggle"><input type="checkbox" id="contours"> Show intonation</label>
+      <label class="inline-field">Voice <select id="voice"></select></label>
+      <label class="inline-field">Speed <input id="rate" type="range" min="0.7" max="1.3" step="0.05" value="1"></label>
+    </div>
+  </footer>
+
+  <dialog id="how" class="how" aria-labelledby="how-h">
+    <form method="dialog" class="how-close"><button class="link-btn">Close</button></form>
+    <h2 id="how-h">How a story is made</h2>
+    <ol class="how-steps">
+      <li><strong>Plan.</strong> A narrative plan splits the story into beats (introduction, context, performances, legacy) and picks competency questions for each one, such as who performed where, how many people watched and what the concert raised. The plan seed decides which questions are picked.</li>
+      <li><strong>Query.</strong> Each question runs as a SPARQL query against the Live Aid knowledge graph. These answers are the main evidence for the beat.</li>
+      <li><strong>Expand.</strong> With graph facts on, the people, places and works in each answer become starting points for a short walk of one or two hops through the graph. The most relevant facts found nearby go to the writer as background, never as the main point.</li>
+      <li><strong>Write.</strong> A language model writes each beat for the chosen reader, using the answers first and the nearby facts second, and picks up from the end of the previous beat.</li>
+      <li><strong>Narrate.</strong> Each sentence is split into clauses with a pitch contour and a pause: rising when the thought continues, falling at the end of a statement and falling further at the end of a beat. Your browser's voice reads it aloud.</li>
+    </ol>
+    <p>Open <em>Where this came from</em> under any beat to see its questions, the answers the graph returned and the nearby facts the writer was given.</p>
+    <p class="how-cite">Barla and de Berardinis, <cite>Competency Questions as Executable Plans: A Controlled RAG Architecture for Cultural Heritage Storytelling</cite>, ESWC 2026.</p>
+  </dialog>
+
+  <span id="measure" class="sentence measure" aria-hidden="true"></span>
+  <script src="static/app.js"></script>
+</body>
+</html>

@@ -103,6 +103,23 @@ python run_narrative_grid.py   --personas Luca   --lengths Long   --patterns Gra
 
 ---
 
+## Web app and API
+
+`composite_rag_pipeline/storyrag_app` serves the Enriched pipeline as an interactive app: choose a
+persona and story length, watch the beats being written, open the evidence behind each one and
+listen to the narration. The same features are available as a REST API.
+
+```bash
+cd composite_rag_pipeline
+pip install -r requirements-app.txt
+export GOOGLE_API_KEY="your_api_key_here"
+python -m storyrag_app serve --port 8765        # http://localhost:8765, API docs at /api/docs
+```
+
+For a server, `docker compose -f compose.app.yaml up -d --build` (see `composite_rag_pipeline/storyrag_app/README.md`).
+
+---
+
 ## One-click evaluation
 
 Assumed working directory: `composite_rag_pipeline`.

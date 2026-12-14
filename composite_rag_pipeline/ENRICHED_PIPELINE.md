@@ -71,23 +71,17 @@ Most CQ queries return only literals, so `row_uri` alone seeded just 1 of 12 CQs
 - `generator/trace_Enriched.md`: a readable, per-beat audit of the run.
 - `params/graph_expansion_config.json`: the resolved knobs, including `variant` (`CQ+graph` or `CQ-only`).
 
-## Demo UI (narrated)
+## Web app and API
+
+The Enriched pipeline is also served as an app: persona and length picker, live beats, an evidence
+panel per beat, narration with prosody, saved and featured stories, and a REST API (`/api/v1`).
 
 ```bash
 cd composite_rag_pipeline
-../.venv/bin/python -m uvicorn demo_app.server:app --port 8765
+python -m storyrag_app serve --port 8765      # needs GOOGLE_API_KEY, or STORYRAG_LLM_PROVIDER=ollama
 ```
 
-Open http://localhost:8765 (Chrome or Safari).
-
-- **Compose**: pick persona, length, CQ only or CQ + graph, hops, seed and model (local Ollama models are listed automatically; Gemini appears when `GOOGLE_API_KEY` is set). Beats stream in as they're written and are saved to `runs/ui/<timestamp>-…/`.
-- **Evidence** on each beat shows its questions, direct CQ rows, seed entities, and the graph facts it received (which seed and hop reached each one).
-- **Saved stories** replays earlier runs instantly, which is the safe option for a live demo.
-- **Narration** uses the browser's speech engine, clause by clause, following the prosody plan in `generator/prosody.py`: rise (+2 st) on continuing clauses, fall (−2 st) at statement ends, a deeper fall (−4 st) closing each beat, +4 st on questions, pauses scaled to the boundary, and 92% speed on figures. Toggle **Prosody** off for a flat A/B comparison; **Show contours** colours each clause by its contour; clicking a clause narrates from there.
-- **Prosody markup = LLM SSML** asks the model to mark up each beat with the same SSML convention (one extra call per beat). It falls back to the rules if the markup changes any words.
-- **Export SSML** downloads `<speak>` markup per beat for a cloud TTS (Google, Azure, Polly) if you want studio-quality voices later.
-
-Voice quality depends on the installed system voices. On macOS, download an "Enhanced" or "Premium" English voice (System Settings → Accessibility → Spoken Content → System voice → Manage Voices) and pick it in the player.
+See `storyrag_app/README.md` for configuration, the API and deployment with Docker.
 
 ## Demo (CLI)
 

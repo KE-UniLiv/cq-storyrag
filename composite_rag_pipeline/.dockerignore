@@ -1,0 +1,20 @@
+# Allow-list: only what the web app needs goes into the image.
+*
+!requirements-app.txt
+!storyrag_app/
+!config/
+!generator/
+!retriever/
+!planner/planner_dual_random.py
+!pipeline_enriched.py
+!pipeline_programmatic.py
+!data/narrative_plans.json
+!data/liveaid_instances_master.ttl
+!index/KG/cq_metadata.json
+!index/Hybrid/cq_metadata.json
+
+# Leftover artifacts inside the allowed folders
+**/__pycache__
+**/*.pyc
+generator/*.jsonl
+generator/*.md
