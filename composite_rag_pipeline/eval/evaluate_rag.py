@@ -664,14 +664,17 @@ def evaluate_run(answers_jsonl: Path, plan_json: Path, pattern_name: str = "Run"
         idx = rec.get("beat_index", 0)
         text = rec.get("text", "")
         title = rec.get("beat_title") or (items[idx]["beat"] if idx < len(items) else f"Section {idx+1}")
-        item = items[idx] if idx < len(items) else {}
+        # A beat has several CQ items, so score against all of them (items[idx] picked a CQ from another beat).
+        beat_items = [it for it in items if int((it.get("beat") or {}).get("index", -1)) == int(idx)]
+        if not beat_items:
+            beat_items = [items[idx]] if idx < len(items) else [{}]
 
         # A) Build factlets (KG/Hybrid exact prompt facts; Graph arrow lines)
-        factlets = build_factlets_from_item(item)
+        factlets = list(dict.fromkeys(fl for it in beat_items for fl in build_factlets_from_item(it)))
         factlets_count = len(factlets)
 
         # B) Keep your existing triples (for when they exist)
-        facts = extract_facts_from_plan_item(item) if 'extract_facts_from_plan_item' in globals() else []
+        facts = [f for it in beat_items for f in extract_facts_from_plan_item(it)] if 'extract_facts_from_plan_item' in globals() else []
         facts_count = len(facts)
 
         # C) Choose evidence mode: prefer factlets if available

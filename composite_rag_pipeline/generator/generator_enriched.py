@@ -1,27 +1,12 @@
 #!/usr/bin/env python3
-"""
-Beat-level story generator for the Enriched RAG pipeline
-(CQ backbone + per-beat graph expansion).
-
-Reuses LLM calls and text utilities from generator_dual.
-Adds two-tier prompt construction:
-  PRIMARY CONTEXT   – direct CQ SPARQL evidence (must anchor every beat)
-  SUPPORTING CONTEXT – graph-expanded evidence (enriches but does not replace)
-
-Output interface is identical to generator_dual.generate():
-  returns (story_markdown, answers_stream)
-
-answers_stream records include expansion_traces so downstream evaluation
-can inspect what the graph expansion contributed per beat.
-"""
+"""Beat-level generation from CQ evidence packs: PRIMARY (CQ rows) anchors, SUPPORTING (graph) enriches."""
 from __future__ import annotations
 
 import re
 import textwrap
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-# ---- Reuse shared utilities from generator_dual -------------------------
 from generator.generator_dual import (
     _append_jsonl,
     _clean_story_text_remove_sections_and_citations,
@@ -29,12 +14,12 @@ from generator.generator_dual import (
     _score_row_for_fact_density,
     _split_sentences,
     _strip_meta_leadins,
-    _trim_to_budget,
     load_persona_pack,
     llm_generate,
     log_prompt,
     make_prompt_record,
 )
+from retriever.evidence_pack_builder import fact_to_line, fill_placeholders, row_to_line
 
 try:
     from generator.generator_dual import soften_readability
@@ -43,80 +28,15 @@ except ImportError:
         return text
 
 
-# =============================================================================
-# Row → readable text helpers
-# =============================================================================
-
-def _clean_n3_value(v: str) -> str:
-    """Strip N3 encoding from a SPARQL result value."""
-    v = v.strip()
-    if v.startswith("<") and v.endswith(">"):
-        return v[1:-1]
-    if v.startswith('"') and "^^" in v:
-        return v.split("^^")[0].strip('"')
-    if len(v) >= 2 and v[0] == v[-1] == '"':
-        return v[1:-1]
-    return v
-
-
-def _row_to_context_line(row: Dict[str, Any]) -> Optional[str]:
-    """Convert a direct SPARQL result row to a clean context line."""
-    parts = []
-    for k, v in row.items():
-        if isinstance(k, str) and k.startswith("__"):
-            continue
-        if isinstance(v, str) and v.strip():
-            cleaned = _clean_n3_value(v)
-            if cleaned:
-                parts.append(cleaned)
-    if not parts:
-        return None
-    return " — ".join(parts)
-
-
-def _uri_to_label(uri: str) -> str:
-    """Convert a URI to a human-readable label."""
-    uri = str(uri).strip()
-    if uri.startswith("<") and uri.endswith(">"):
-        uri = uri[1:-1]
-    if "#" in uri:
-        label = uri.split("#")[-1]
-    elif "/" in uri:
-        label = uri.rstrip("/").split("/")[-1]
-    else:
-        label = uri
-    return label.replace("_", " ").strip()
-
-
-def _expanded_row_to_line(row: Dict[str, Any]) -> Optional[str]:
-    """Format a graph-expansion triple as a readable context line."""
-    s = _uri_to_label(str(row.get("subject", "")))
-    p = _uri_to_label(str(row.get("predicate", "")))
-    o = _uri_to_label(str(row.get("object", "")))
-    if not s or not p or not o:
-        return None
-    return f"{s} {p} {o}"
-
-
-# =============================================================================
-# Prompt builder
-# =============================================================================
-
 def build_enriched_prompt(
     persona_description: str,
     beat_idx: int,
     beat_title: str,
+    questions: List[str],
     direct_lines: List[str],
     expanded_lines: List[str],
+    previous_text: str = "",
 ) -> Tuple[str, List[str]]:
-    """
-    Build a two-tier prompt for enriched generation.
-
-    PRIMARY CONTEXT   – direct CQ SPARQL evidence; must anchor the beat
-    SUPPORTING CONTEXT – graph-expanded evidence; may enrich but not replace
-
-    Returns (prompt_text, combined_context_lines).
-    """
     instruction = [
         "You are writing a factual, engaging story section. Do NOT roleplay as the audience.",
         f"Section context — Beat {beat_idx + 1}: {beat_title}",
@@ -128,47 +48,61 @@ def build_enriched_prompt(
         "- Don'ts: no first person, no speculation, no meta lead-ins; start directly.",
         "",
         "Use ONLY the CONTEXT below. Do not add any fact not present in CONTEXT.",
-        "PRIMARY facts must anchor the narrative; each PRIMARY item should appear as a clause.",
-        "SUPPORTING facts may add contextual texture — use them only where they directly "
-        "relate to an already-established PRIMARY claim.",
+        "The section must answer the QUESTIONS using PRIMARY facts; each PRIMARY item should appear as a clause.",
+        "SUPPORTING facts may add contextual texture — use one only where it relates to a PRIMARY claim; skip the rest.",
         "",
         "Rules:",
         "- One paragraph; third person; no bullets or headings.",
-        "- Begin with the event name to anchor the narrative.",
+        "- Open with this section's main subject; do not repeat the previous section's opening or facts.",
         "- Realize every PRIMARY fact as an explicit clause using exact predicate wording.",
         "- Do not invent facts not present in CONTEXT.",
         "- If a PRIMARY detail is missing, acknowledge the gap briefly rather than inventing it.",
     ]
-
-    header = "\n".join(instruction)
-
-    primary_block = (
-        "PRIMARY CONTEXT (CQ direct evidence — answer this beat):\n"
-        + ("\n".join(direct_lines) if direct_lines else "(none)")
-    )
-
-    supporting_block = (
-        "SUPPORTING CONTEXT (graph expansion — use to enrich, not replace):\n"
-        + ("\n".join(expanded_lines) if expanded_lines else "(none)")
-    )
-
-    prompt = textwrap.dedent(f"""
-        {header}
-
-        {primary_block}
-
-        {supporting_block}
-
-        Now write the story section in third person as one cohesive paragraph.
-    """).strip()
-
-    context_lines = direct_lines + expanded_lines
-    return prompt, context_lines
+    blocks = [
+        "\n".join(instruction),
+        "QUESTIONS THIS SECTION ANSWERS:\n" + ("\n".join(f"- {q}" for q in questions) or "(none)"),
+        "PRIMARY CONTEXT (CQ direct evidence — answer this beat):\n" + ("\n".join(direct_lines) or "(none)"),
+        "SUPPORTING CONTEXT (graph expansion — use to enrich, not replace):\n" + ("\n".join(expanded_lines) or "(none)"),
+    ]
+    if previous_text:
+        blocks.append("PREVIOUS SECTION ENDED WITH (for continuity only, do not repeat):\n" + previous_text)
+    blocks.append("Now write the story section in third person as one cohesive paragraph.")
+    return "\n\n".join(textwrap.dedent(b).strip() for b in blocks), direct_lines + expanded_lines
 
 
-# =============================================================================
-# Main generate function
-# =============================================================================
+def _pick_support_facts(packs: List[Dict[str, Any]], limit: int, used: set) -> List[Dict[str, Any]]:
+    """Round-robin across the beat's CQs so one CQ can't take every slot; skip facts used in earlier beats."""
+    queues = [[{**f, "cq_id": p["cq_id"]} for f in p.get("expansion_trace") or []] for p in packs]
+    picked: List[Dict[str, Any]] = []
+    seen_here: set = set()
+    while len(picked) < limit and any(queues):
+        for q in queues:
+            while q:
+                f = q.pop(0)
+                line = fact_to_line(f)
+                if line in used or line in seen_here:
+                    continue
+                picked.append(f)
+                seen_here.add(line)
+                break
+            if len(picked) >= limit:
+                break
+    return picked
+
+
+def _tidy_punctuation(text: str) -> str:
+    # soften_readability can split a sentence and leave ". ," or ". ." behind.
+    text = re.sub(r"\.\s*,\s*([\"”])", r",\1", text)
+    text = re.sub(r"\.\s*,\s*", ", ", text)
+    text = re.sub(r"\.\s*\.(?!\.)", ".", text)
+    text = re.sub(r"\.\s*,?\s*([\"”])", r".\1", text)
+    return re.sub(r"\s{2,}", " ", text).strip()
+
+
+def _last_sentences(text: str, n: int = 2) -> str:
+    sents = _split_sentences(text or "")
+    return " ".join(sents[-n:]) if sents else ""
+
 
 def generate(
     *,
@@ -187,162 +121,112 @@ def generate(
     claims_out: Optional[str] = None,
     story_clean_out: Optional[str] = None,
     run_id: Optional[str] = None,
+    carry_previous_beat: bool = True,
+    on_beat: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[str, List[Dict[str, Any]]]:
-    """
-    Generate a story using CQ direct evidence + graph-expanded supporting evidence.
-
-    Items in plan_with_evidence are expected to have (from evidence_pack_builder):
-      rows            – direct SPARQL evidence rows
-      expanded_rows   – graph-expansion triples as row-style dicts
-      expansion_trace – traceability metadata (seeds, counts, summary)
-
-    Returns (story_markdown, answers_stream).
-    answers_stream entries include expansion_traces so downstream evaluation
-    can audit what graph expansion contributed to each beat.
-    """
+    """Returns (story_markdown, answers_stream); llm_provider='none' builds prompts without calling an LLM."""
     persona = plan.get("persona") or "Narrator"
-    beats   = plan.get("beats") or []
-    items   = plan_with_evidence.get("items") or []
+    beats = plan.get("beats") or []
+    items = plan_with_evidence.get("items") or []
 
-    # Group items by beat index
+    try:
+        persona_desc = load_persona_pack(persona, path="config/personas.yaml")["description"]
+    except Exception:
+        persona_desc = "General reader; prefers clarity over flourish."
+
     by_beat: Dict[int, List[Dict[str, Any]]] = {}
     for it in items:
-        b   = it.get("beat") or {}
-        idx = int(b.get("index", 0))
-        by_beat.setdefault(idx, []).append(it)
+        by_beat.setdefault(int((it.get("beat") or {}).get("index", 0)), []).append(it)
 
     answers_stream: List[Dict[str, Any]] = []
-    story_lines:    List[str] = []
+    story_lines: List[str] = []
     claims_path = Path(claims_out) if claims_out else None
+    used_support: set = set()
+    previous_text = ""
 
     for b in beats:
-        beat_idx   = int(b.get("index", 0))
+        beat_idx = int(b.get("index", 0))
         beat_title = b.get("title") or "Untitled"
         beat_items = by_beat.get(beat_idx, [])
+        packs = [it.get("evidence_pack") or {"cq_id": it.get("id") or "CQ-UNK"} for it in beat_items]
+        questions = [p.get("cq_text") or fill_placeholders(it.get("question") or "", params)
+                     for p, it in zip(packs, beat_items)]
 
-        # ---- Collect evidence per CQ ----
-        direct_rows_by_cq: Dict[str, List[Dict[str, Any]]] = {}
-        all_expanded_rows: List[Dict[str, Any]] = []
-        expansion_traces:  List[Dict[str, Any]] = []
-
+        direct_rows: List[Dict[str, Any]] = []
         for it in beat_items:
-            cqid = it.get("id") or "CQ-UNK"
-            for r in (it.get("rows") or []):
-                r2 = dict(r)
-                r2["__cq_id"] = cqid
-                direct_rows_by_cq.setdefault(cqid, []).append(r2)
-            all_expanded_rows.extend(it.get("expanded_rows") or [])
-            if it.get("expansion_trace"):
-                expansion_traces.append({"cq_id": cqid, **it["expansion_trace"]})
-
-        # ---- Build direct context lines (fact-density ranked) ----
-        all_direct = [r for rows in direct_rows_by_cq.values() for r in rows]
-        all_direct.sort(key=_score_row_for_fact_density, reverse=True)
-
+            for r in it.get("rows") or []:
+                direct_rows.append({**r, "__cq_id": it.get("id") or "CQ-UNK"})
+        direct_rows.sort(key=_score_row_for_fact_density, reverse=True)
         direct_lines: List[str] = []
-        seen_direct: set = set()
-        for row in all_direct[:max_facts_per_beat]:
-            line = _row_to_context_line(row)
-            if line and line not in seen_direct:
+        for row in direct_rows[:max_facts_per_beat]:
+            line = row_to_line(row)
+            if line and line not in direct_lines:
                 direct_lines.append(line)
-                seen_direct.add(line)
 
-        # ---- Build expanded context lines ----
-        expanded_lines: List[str] = []
-        seen_expanded: set = set()
-        for row in all_expanded_rows[:max_expanded_facts]:
-            line = _expanded_row_to_line(row)
-            if line and line not in seen_expanded:
-                expanded_lines.append(line)
-                seen_expanded.add(line)
+        support = _pick_support_facts(packs, max_expanded_facts, used_support)
+        expanded_lines = [fact_to_line(f) for f in support]
+        used_support.update(expanded_lines)
 
-        # ---- Load persona ----
-        try:
-            pack        = load_persona_pack(persona, path="config/personas.yaml")
-            persona_desc = pack["description"]
-        except Exception:
-            persona_desc = "General reader; prefers clarity over flourish."
-
-        # ---- Build prompt ----
         prompt, context_lines = build_enriched_prompt(
             persona_description=persona_desc,
             beat_idx=beat_idx,
             beat_title=beat_title,
+            questions=questions,
             direct_lines=direct_lines,
             expanded_lines=expanded_lines,
+            previous_text=_last_sentences(previous_text) if carry_previous_beat else "",
+        )
+        print(f"[{mode}] Beat {beat_idx + 1} ({beat_title}): {len(direct_lines)} direct, {len(expanded_lines)} supporting facts")
+
+        log_prompt(
+            make_prompt_record(
+                prompt_text=prompt,
+                meta={"persona": persona, "beat_index": beat_idx, "beat_title": beat_title, "citation_style": citation_style},
+                model=llm_model, temperature=0.5, top_p=1.0, run_id=run_id,
+            ),
+            "outputs/prompts_log.jsonl",
         )
 
-        print(
-            f"[Enriched] Beat {beat_idx + 1} ({beat_title}): "
-            f"{len(direct_lines)} direct, {len(expanded_lines)} expanded facts"
-        )
+        if (llm_provider or "").lower() == "none":
+            text = f"[dry run: no LLM] {len(direct_lines)} primary and {len(expanded_lines)} supporting facts prepared."
+        else:
+            text = llm_generate(llm_provider, llm_model, prompt, ollama_num_ctx=ollama_num_ctx)
+            if enforce_citation_each_sentence and citation_style == "cqid":
+                text = _ensure_sentence_citations_cqid(text, packs[0]["cq_id"] if packs else None)
+            text = _tidy_punctuation(soften_readability(_strip_meta_leadins(text), target_words_per_sent=20))
+        previous_text = text if (llm_provider or "").lower() != "none" else ""
 
-        # ---- Log prompt ----
-        meta = {
-            "persona":       persona,
-            "beat_index":    beat_idx,
-            "beat_title":    beat_title,
-            "citation_style": citation_style,
-        }
-        rec = make_prompt_record(
-            prompt_text=prompt,
-            meta=meta,
-            model=llm_model,
-            temperature=0.5,
-            top_p=1.0,
-            run_id=run_id,
-        )
-        log_prompt(rec, "outputs/prompts_log.jsonl")
-
-        # ---- Generate ----
-        text = llm_generate(llm_provider, llm_model, prompt, ollama_num_ctx=ollama_num_ctx)
-
-        # Optional per-sentence citation enforcement
-        if enforce_citation_each_sentence and citation_style == "cqid":
-            fallback_cqid = next(iter(direct_rows_by_cq), None)
-            text = _ensure_sentence_citations_cqid(text, fallback_cqid)
-
-        text = _strip_meta_leadins(text)
-        text = soften_readability(text, target_words_per_sent=20)
-
-        # ---- Accumulate story ----
         story_lines.append(f"## {beat_title}\n\n{text}\n")
-
-        # ---- Answers record ----
-        # Includes expansion_traces for full traceability
         answers_stream.append({
-            "beat_index":  beat_idx,
-            "beat_title":  beat_title,
+            "mode": mode,
+            "beat_index": beat_idx,
+            "beat_title": beat_title,
+            "cq_ids": [p["cq_id"] for p in packs],
+            "questions": questions,
             "direct_evidence_by_cq": {
-                cqid: [_row_to_context_line(r) for r in rows if _row_to_context_line(r)]
-                for cqid, rows in direct_rows_by_cq.items()
+                it.get("id") or "CQ-UNK": [ln for ln in (row_to_line(r) for r in it.get("rows") or []) if ln]
+                for it in beat_items
             },
-            "expanded_evidence": [
-                _expanded_row_to_line(r) for r in all_expanded_rows[:max_expanded_facts]
-                if _expanded_row_to_line(r)
-            ],
-            "expansion_traces": expansion_traces,
-            "context_lines":    context_lines,
-            "text":             text,
+            "expanded_evidence": expanded_lines,
+            "supporting_facts_used": support,
+            "seed_entities_by_cq": {p["cq_id"]: p.get("seed_entities", []) for p in packs},
+            "expansion_traces": [{"cq_id": it.get("id"), **(it.get("expansion_trace") or {})} for it in beat_items],
+            "context_lines": context_lines,
+            "prompt": prompt,
+            "text": text,
         })
+        if on_beat:
+            on_beat(answers_stream[-1])
 
-        # ---- Claims ----
         if claims_path:
             for sent in _split_sentences(text):
                 _append_jsonl(claims_path, {
-                    "mode":        mode,
-                    "beat_index":  beat_idx,
-                    "beat_title":  beat_title,
-                    "sentence":    sent,
-                    "direct_cq_ids": list(direct_rows_by_cq.keys()),
+                    "mode": mode, "beat_index": beat_idx, "beat_title": beat_title,
+                    "sentence": sent, "direct_cq_ids": [p["cq_id"] for p in packs],
                 })
 
     story_md = "\n".join(story_lines)
-
-    # Write clean story (no headings, no citations)
     if story_clean_out:
-        clean = _clean_story_text_remove_sections_and_citations(story_md)
         Path(story_clean_out).parent.mkdir(parents=True, exist_ok=True)
-        Path(story_clean_out).write_text(clean, encoding="utf-8")
-
+        Path(story_clean_out).write_text(_clean_story_text_remove_sections_and_citations(story_md), encoding="utf-8")
     return story_md, answers_stream

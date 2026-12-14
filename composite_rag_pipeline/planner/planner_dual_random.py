@@ -297,7 +297,7 @@ def _plan_intersect(
         kg = [r for r in by_kg.get(slug, []) if (r.get("sparql") or "").strip()]
         hy = [r for r in by_hy.get(slug, []) if (r.get("sparql") or "").strip()]
 
-        ids_inter = list({r["id"] for r in kg}.intersection({r["id"] for r in hy}))
+        ids_inter = sorted({r["id"] for r in kg}.intersection({r["id"] for r in hy}))  # sorted: set order varies per process
         rng.shuffle(ids_inter)
 
         take_ids: List[str] = []

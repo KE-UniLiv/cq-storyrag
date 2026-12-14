@@ -151,7 +151,7 @@ def simple_clean_story(text: str) -> str:
     return "\n\n".join(out).strip() + ("\n" if out else "")
 
 def _norm_pat(p: str) -> str:
-    m = {"kg": "KG", "hybrid": "Hybrid", "graph": "Graph", "enriched": "Enriched"}
+    m = {"kg": "KG", "hybrid": "Hybrid", "graph": "Graph", "enriched": "Enriched", "cqonly": "CQOnly"}
     return m.get(p.lower().strip(), p)
 
 def build_cmd(pattern: str, persona: str, length: str, seed: int, run_root: Path) -> List[str]:
@@ -163,6 +163,9 @@ def build_cmd(pattern: str, persona: str, length: str, seed: int, run_root: Path
         args: List[str] = [sys.executable, str(PIPELINE_GRAPH)]
     elif pattern.lower() == "enriched":
         args: List[str] = [sys.executable, str(PIPELINE_ENRICHED)]
+    elif pattern.lower() == "cqonly":
+        # Same planner, retriever and prompt as Enriched, with graph expansion switched off.
+        args: List[str] = [sys.executable, str(PIPELINE_ENRICHED), "--max_hops", "0", "--variant_name", "CQOnly"]
     else:
         args: List[str] = [sys.executable, str(PIPELINE_PATH)]
         args += ["--pattern", pattern]
@@ -296,6 +299,7 @@ def run_eval(root: Path, report_dir: Path):
 # Main
 # =========================
 def main():
+    global LLM_PROVIDER, LLM_MODEL
     ap = argparse.ArgumentParser(description="Run KG/Hybrid (or Graph) N× per persona×length; bundle + eval.")
     ap.add_argument("--personas", nargs="+", required=True, help="Persona names (space-separated)")
     ap.add_argument("--lengths", nargs="+", required=True, help="Story lengths (e.g., Short Medium Long)")
@@ -311,7 +315,12 @@ def main():
         default=RUNS_PER_GROUP,
         help=f"Number of runs per persona×length×pattern (default: {RUNS_PER_GROUP})",
     )
+    ap.add_argument("--llm_provider", default=LLM_PROVIDER, choices=["gemini", "ollama", "none"], help="none = dry run for Enriched/CQOnly only")
+    ap.add_argument("--llm_model", default=None, help="Defaults to gemini-2.5-flash, or qwen2.5:14b-instruct-q8_0 for ollama")
     args = ap.parse_args()
+
+    LLM_PROVIDER = args.llm_provider
+    LLM_MODEL = args.llm_model or ("qwen2.5:14b-instruct-q8_0" if LLM_PROVIDER == "ollama" else LLM_MODEL)
 
     ts = time.strftime("%Y%m%d-%H%M%S")
     patterns = [_norm_pat(p) for p in args.patterns]

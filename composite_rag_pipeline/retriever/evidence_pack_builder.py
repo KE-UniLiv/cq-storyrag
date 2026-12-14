@@ -1,107 +1,111 @@
 #!/usr/bin/env python3
-"""
-Evidence pack builder for the Enriched RAG pipeline.
-
-Merges CQ SPARQL results (direct evidence) with per-beat bounded graph
-expansion (supporting evidence).  Each item in plan_with_evidence is
-augmented in place with:
-
-  expanded_rows    – graph-expansion triples as row-style dicts
-  expansion_trace  – seed URIs, node/edge counts, and summary (for
-                     traceability and evaluation)
-
-The original plan_with_evidence dict is never mutated; a deep copy is
-returned so the caller can diff before/after if needed.
-"""
+"""Merge CQ direct evidence with bounded graph expansion into one inspectable pack per CQ."""
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any, Dict, List, Optional
 
 from rdflib import Graph
 
-from retriever.graph_expander import expand_from_seeds, extract_seeds_from_rows
+from retriever.graph_expander import ExpansionConfig, KGIndex, expand_from_seeds, extract_seeds, tokens
+
+
+def clean_n3_value(v: str) -> str:
+    v = v.strip()
+    if v.startswith("<") and v.endswith(">"):
+        return v[1:-1]
+    if v.startswith('"') and "^^" in v:
+        return v.split("^^")[0].strip('"')
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        return v[1:-1]
+    return v
+
+
+def row_to_line(row: Dict[str, Any]) -> Optional[str]:
+    parts = [clean_n3_value(v) for k, v in row.items()
+             if not (isinstance(k, str) and k.startswith("__")) and isinstance(v, str) and v.strip()]
+    parts = [p for p in parts if p]
+    return " — ".join(parts) if parts else None
+
+
+def fact_to_line(fact: Dict[str, Any]) -> str:
+    return f"{fact['subject']} {fact['predicate']} {fact['object']}"
+
+
+def fill_placeholders(text: str, params: Dict[str, Any]) -> str:
+    return re.sub(r"\[([A-Za-z0-9_]+)\]", lambda m: str(params.get(m.group(1), m.group(0))), text or "")
+
+
+def _bound_entities(item: Dict[str, Any], bindings: Dict[str, Any]) -> List[tuple]:
+    found = (item.get("binding_report") or {}).get("found") or []
+    return [(var, bindings[var]) for var in found if isinstance(bindings.get(var), str)]
+
+
+def build_evidence_pack(
+    item: Dict[str, Any],
+    index: KGIndex,
+    cfg: ExpansionConfig,
+    *,
+    persona: str = "",
+    bindings: Optional[Dict[str, Any]] = None,
+    question_params: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    cq_text = fill_placeholders(item.get("question") or "", question_params or {})
+    beat = item.get("beat") or {}
+    direct = [ln for ln in (row_to_line(r) for r in item.get("rows") or []) if ln]
+
+    seeds = extract_seeds(item.get("rows") or [], index,
+                          bound_entities=_bound_entities(item, bindings or {}), cfg=cfg)
+    # Seed names appear in nearly every neighbouring fact, so they would make every fact look relevant.
+    entity_names = [s["label"] for s in seeds]
+    entity_names += [str(v) for k, v in (question_params or {}).items() if f"[{k}]" in (item.get("question") or "")]
+    entity_tokens = set().union(*(tokens(n) for n in entity_names)) if entity_names else set()
+    cq_terms = (tokens(cq_text) | tokens(beat.get("title", ""))) - entity_tokens
+    exp = expand_from_seeds(index, seeds, cq_terms=cq_terms, direct_text=" ".join(direct), cfg=cfg)
+
+    return {
+        "cq_id": item.get("id") or "CQ-UNK",
+        "cq_text": cq_text,
+        "beat_index": int(beat.get("index", 0)),
+        "beat_title": beat.get("title") or "",
+        "persona": persona,
+        "direct_evidence": direct,
+        "seed_entities": seeds,
+        "expanded_evidence": [fact_to_line(f) for f in exp["facts"]],
+        "expansion_trace": exp["facts"],
+        "cq_terms": sorted(cq_terms),
+        "expansion_stats": {**exp["stats"], "seeds": len(seeds),
+                            "reason": None if seeds else "no_seeds_found"},
+    }
 
 
 def build_evidence_packs(
     plan_with_evidence: Dict[str, Any],
     kg: Graph,
     *,
-    max_hops: int = 1,
-    max_nodes: int = 50,
-    top_k: int = 20,
-    edge_types_exclude: Optional[List[str]] = None,
+    expansion_cfg: Optional[Dict[str, Any]] = None,
+    persona: str = "",
+    bindings: Optional[Dict[str, Any]] = None,
+    question_params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """
-    Augment every item in *plan_with_evidence* with graph-expanded evidence.
-
-    Parameters
-    ----------
-    plan_with_evidence  : output of retriever_local_rdflib.run()
-    kg                  : loaded rdflib Graph (shared across all beats)
-    max_hops            : hop depth for graph expansion
-    max_nodes           : max subgraph nodes per item
-    top_k               : max triples kept per item (degree-ranked)
-    edge_types_exclude  : predicate local-names to exclude from expansion
-
-    Returns
-    -------
-    A new dict (deep copy of plan_with_evidence) where each item has two
-    additional fields:
-
-    expanded_rows : list[dict]
-        Each entry: {"subject", "predicate", "object", "__source": "graph_expansion"}
-        These are row-compatible with the generator's fact-packing logic.
-
-    expansion_trace : dict
-        {"seeds", "nodes_count", "edges_count", "triples_kept", "summary"}
-        Provides full traceability for evaluation and debugging.
-    """
+    """Return a deep copy of plan_with_evidence where each item gains evidence_pack, expanded_rows, expansion_trace."""
+    cfg = ExpansionConfig.from_dict(expansion_cfg)
+    index = KGIndex(kg)
     result = copy.deepcopy(plan_with_evidence)
 
     for item in result.get("items", []):
-        rows = item.get("rows") or []
-        seeds = extract_seeds_from_rows(rows, kg)
-
-        if not seeds:
-            item["expanded_rows"] = []
-            item["expansion_trace"] = {
-                "seeds": [],
-                "nodes_count": 0,
-                "edges_count": 0,
-                "triples_kept": 0,
-                "reason": "no_seeds_found",
-            }
-            continue
-
-        exp = expand_from_seeds(
-            kg,
-            seeds,
-            max_hops=max_hops,
-            max_nodes=max_nodes,
-            top_k=top_k,
-            edge_types_exclude=edge_types_exclude,
-        )
-
-        # Convert triples to row-style dicts so the generator can handle
-        # them with the same factlet-building logic as direct KG rows.
-        expanded_rows = [
-            {
-                "subject":   s,
-                "predicate": p,
-                "object":    o,
-                "__source":  "graph_expansion",
-            }
-            for s, p, o in exp["triples"]
+        pack = build_evidence_pack(item, index, cfg, persona=persona,
+                                   bindings=bindings, question_params=question_params)
+        item["evidence_pack"] = pack
+        # Row-shaped copy consumed by eval/evaluate_rag.py for support/coverage scoring.
+        item["expanded_rows"] = [
+            {"subject": f["subject"], "predicate": f["predicate"], "object": f["object"],
+             "__source": "graph_expansion", "__seed": f["seed"], "__hop": f["hop"]}
+            for f in pack["expansion_trace"]
         ]
-
-        item["expanded_rows"] = expanded_rows
         item["expansion_trace"] = {
-            "seeds":        exp["seeds"],
-            "nodes_count":  exp["nodes_count"],
-            "edges_count":  exp["edges_count"],
-            "triples_kept": len(expanded_rows),
-            "summary":      exp["summary"],
+            "seeds": [s["uri"] for s in pack["seed_entities"]],
+            **pack["expansion_stats"],
         }
-
     return result

@@ -46,13 +46,13 @@
       "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nSELECT DISTINCT ?eventName ?venueName ?city\nWHERE {\n    {event} a schema:MusicEvent;\n        schema:name ?eventName ;\n        schema:location ?venue .\n  ?venue schema:name ?venueName .\n  ?venue schema:addressLocality ?city .\n  FILTER(?venue != ex:Global)\n}\nORDER BY ?city"
     },
     {
-      "id": "CQ-L8",
-      "question": "When did [Event] take place?",
+      "id": "CQ-E6",
+      "question": "Which venue hosted [Event]?",
       "beat": {
         "index": 1,
         "title": "Context Setup"
       },
-      "sparql": "PREFIX schema: <http://schema.org/>\nPREFIX ex: <http://wembrewind.live/ex#>\nSELECT ?eventName ?date\nWHERE {\n    BIND(  {event} AS ?event)\n    ?event schema:name ?eventName .\n    ?event schema:startDate ?date .\n}"
+      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nSELECT DISTINCT ?eventName (GROUP_CONCAT(DISTINCT ?venueName; separator=\", \") AS ?allVenues)\nWHERE {\n    ?event a schema:MusicEvent ;\n           schema:location ?venue .\n    ?venue a schema:Place ;\n           schema:name ?venueName .\n    ?event schema:name ?eventName .\n    FILTER(?event =   {event})\n}\nGROUP BY ?eventName"
     },
     {
       "id": "CQ-L9",
@@ -64,22 +64,22 @@
       "sparql": "PREFIX schema: <http://schema.org/>\nPREFIX ex: <http://wembrewind.live/ex#>\nSELECT ?eventName ?founderName\nWHERE {\n    BIND(  {event} AS ?event)\n    ?event schema:name ?eventName .\n    ?event schema:organizer ?founder .\n    ?founder schema:name ?founderName .\n}"
     },
     {
-      "id": "CQ-E24",
-      "question": "Why is [MusicGroup]’s performance at [Event] considered iconic?",
+      "id": "CQ-E22",
+      "question": "Which organization failed to archive the broadcast of [Event]?",
       "beat": {
         "index": 2,
         "title": "Audience Interaction"
       },
-      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX mm: <https://w3id.org/polifonia/ontology/music-meta/>\nSELECT ?artistName ?reason ?url\nWHERE {\n    BIND ({musicgroup} as ?artist)\n    BIND ({event} as ?event)\n    ?performance a mm:LivePerformance ;\n                 schema:isPartOf   ?event ;\n                 schema:performer   ?artist .\n    ?artist schema:name ?artistName .\n    ?review schema:itemReviewed ?performance .\n    ?review schema:reviewBody ?reason .\n    ?review schema:url ?url .\n}"
+      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX mm: <https://w3id.org/polifonia/ontology/music-meta/>\nSELECT ?eventName ?subBroadcastDescription ?broadcastCompanyName ?preserved\nWHERE {\n    BIND ({event} as ?mainEvent)\n    ?mainEvent schema:name ?eventName .\n    ?mainEvent ex:hadBroadcast ?mainBroadcast .\n    ?mainBroadcast schema:subEvent ?subBroadcast .\n    ?subBroadcast schema:description ?subBroadcastDescription .\n    ?subBroadcast schema:provider ?broadcastCompany .\n    ?subBroadcast ex:wasBroadcastPreserved ?preserved .\n    OPTIONAL { ?broadcastCompany schema:name ?broadcastCompanyName }\n    OPTIONAL { ?broadcastCompany rdfs:label ?broadcastCompanyName }\n    FILTER(?preserved = false)\n}\nORDER BY DESC(?preserved)"
     },
     {
-      "id": "CQ-E23",
-      "question": "What is the preservation status of [Event] broadcasts at [Venue]?",
+      "id": "CQ-E21",
+      "question": "Which organization archived the broadcast of [Event]?",
       "beat": {
         "index": 2,
         "title": "Audience Interaction"
       },
-      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nSELECT ?eventName ?subBroadcastDescription ?broadcastCompanyName ?preserved\nWHERE {\n    BIND ({event} as ?mainEvent)\n    ?mainEvent ex:hadBroadcast ?mainBroadcast .\n    ?mainEvent schema:name ?eventName .\n    ?mainBroadcast schema:subEvent ?subBroadcast .\n    ?subBroadcast schema:description ?subBroadcastDescription .\n    ?subBroadcast schema:provider ?broadcastCompany .\n    ?subBroadcast ex:wasBroadcastPreserved ?preserved .\n    OPTIONAL { ?broadcastCompany schema:name ?broadcastCompanyName }\n    OPTIONAL { ?broadcastCompany rdfs:label ?broadcastCompanyName }\n}\nORDER BY DESC(?preserved)"
+      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX mm: <https://w3id.org/polifonia/ontology/music-meta/>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nSELECT ?eventName (GROUP_CONCAT(DISTINCT ?broadcastingCompanyName; separator=\", \") AS ?broadcastingCompanies)\nWHERE {\n    BIND (  {event} as ?event )\n    ?event ex:hadBroadcast ?broadcast .\n    ?event schema:name ?eventName .\n    OPTIONAL { ?broadcast schema:provider ?broadcastingCompany . }\n    OPTIONAL { ?broadcastingCompany schema:name ?broadcastingCompanyName }\n    OPTIONAL { ?broadcastingCompany rdfs:label ?broadcastingCompanyName }\n}\nGROUP BY ?eventName"
     },
     {
       "id": "CQ-E19",
@@ -100,31 +100,22 @@
       "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nPREFIX oa: <http://www.w3.org/ns/oa#>\nPREFIX dct: <http://purl.org/dc/terms/>\nSELECT ?eventName ?text ?url\nWHERE {\n    BIND ({event} AS ?event)\n    ?annotation a oa:Annotation ;\n           dct:subject ex:Performances ;\n           oa:hasTarget ?event ;\n           oa:hasBody ?performances .\n    ?performances schema:citation ?url .\n    ?performances schema:description ?text .\n    ?event schema:name ?eventName .\n}"
     },
     {
-      "id": "CQ-L11",
-      "question": "Which [MusicGroup] song was the third in their [Event] setlist",
+      "id": "CQ-E15",
+      "question": "What genre are associated with [MusicGroup]?",
       "beat": {
         "index": 4,
         "title": "Cultural Impact"
       },
-      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX mm: <https://w3id.org/polifonia/ontology/music-meta/>\nPREFIX schema: <http://schema.org/>\nSELECT ?eventName ?artistName ?song ?position\nWHERE {\n    BIND ({event} AS ?event)\n    BIND ({musicgroup} AS ?artist)\n    BIND (3 AS ?position)\n  ?performance a mm:LivePerformance ;\n               schema:performer   ?artist ;\n               schema:isPartOf   ?event ;\n               ex:setList ?setlist .\n  ?setlist schema:itemListElement ?listItem .\n  ?listItem schema:item ?work .\n  ?listItem schema:position ?position .\n  ?work schema:name ?song .\n  ?artist schema:name ?artistName .\n  ?event schema:name ?eventName .\n}\nORDER BY ?position"
+      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX mm: <https://w3id.org/polifonia/ontology/music-meta/>\nSELECT DISTINCT ?artistName (GROUP_CONCAT(DISTINCT ?genreLabel; separator=\", \") AS ?allGenres)\nWHERE {\n    ?artist schema:name ?artistName .\n    { ?artist schema:genre ?genre } UNION { ?artist mm:hasGenre ?genre } .\n    OPTIONAL { ?genre schema:name ?genreLabel . }\n    OPTIONAL { ?genre rdfs:label ?genreLabel . }\n    BIND(STRAFTER(STR(?genre), \"#\") AS ?localName)\n    FILTER(?artist =   {musicgroup})\n}\nGROUP BY ?artistName"
     },
     {
-      "id": "CQ-E12b",
-      "question": "When and where was [Artist] born?",
+      "id": "CQ-E18",
+      "question": "How did [Event] influence future benefit concerts?",
       "beat": {
         "index": 4,
         "title": "Cultural Impact"
       },
-      "sparql": "PREFIX ex:     <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nSELECT ?artistName ?birthDate ?birthPlace\nWHERE {\n  BIND({singleartist} AS ?artist)\n\n  ?artist schema:name ?artistName .\n  ?artist schema:birthDate ?birthDate .\n  OPTIONAL { ?artist schema:birthPlace ?birthPlace }\n}"
-    },
-    {
-      "id": "CQ-E22",
-      "question": "Which organization failed to archive the broadcast of [Event]?",
-      "beat": {
-        "index": 5,
-        "title": "Legacy & Reflection"
-      },
-      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX mm: <https://w3id.org/polifonia/ontology/music-meta/>\nSELECT ?eventName ?subBroadcastDescription ?broadcastCompanyName ?preserved\nWHERE {\n    BIND ({event} as ?mainEvent)\n    ?mainEvent schema:name ?eventName .\n    ?mainEvent ex:hadBroadcast ?mainBroadcast .\n    ?mainBroadcast schema:subEvent ?subBroadcast .\n    ?subBroadcast schema:description ?subBroadcastDescription .\n    ?subBroadcast schema:provider ?broadcastCompany .\n    ?subBroadcast ex:wasBroadcastPreserved ?preserved .\n    OPTIONAL { ?broadcastCompany schema:name ?broadcastCompanyName }\n    OPTIONAL { ?broadcastCompany rdfs:label ?broadcastCompanyName }\n    FILTER(?preserved = false)\n}\nORDER BY DESC(?preserved)"
+      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nPREFIX oa: <http://www.w3.org/ns/oa#>\nPREFIX dct: <http://purl.org/dc/terms/>\nSELECT ?eventName ?text ?url\nWHERE {\n    BIND ({event} AS ?event)\n    ?annotation a oa:Annotation ;\n           dct:subject ex:Legacy ;\n           oa:hasTarget ?event ;\n           oa:hasBody ?legacy .\n    ?legacy schema:citation ?url .\n    ?legacy schema:description ?text .\n    ?event schema:name ?eventName .\n}"
     },
     {
       "id": "CQ-E20",
@@ -134,6 +125,15 @@
         "title": "Legacy & Reflection"
       },
       "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\nPREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\nPREFIX skos: <http://www.w3.org/2004/02/skos/core#>\nPREFIX oa: <http://www.w3.org/ns/oa#>\nPREFIX dct: <http://purl.org/dc/terms/>\nSELECT ?eventName ?text ?url\nWHERE {\n    BIND ({event} AS ?event)\n    ?annotation a oa:Annotation ;\n           dct:subject ex:Fundraising ;\n           oa:hasTarget ?event ;\n           oa:hasBody ?fundraising .\n    ?fundraising schema:citation ?url .\n    ?fundraising schema:description ?text .\n    ?event schema:name ?eventName .\n}"
+    },
+    {
+      "id": "CQ-E24",
+      "question": "Why is [MusicGroup]’s performance at [Event] considered iconic?",
+      "beat": {
+        "index": 5,
+        "title": "Legacy & Reflection"
+      },
+      "sparql": "PREFIX ex: <http://wembrewind.live/ex#>\nPREFIX schema: <http://schema.org/>\nPREFIX mm: <https://w3id.org/polifonia/ontology/music-meta/>\nSELECT ?artistName ?reason ?url\nWHERE {\n    BIND ({musicgroup} as ?artist)\n    BIND ({event} as ?event)\n    ?performance a mm:LivePerformance ;\n                 schema:isPartOf   ?event ;\n                 schema:performer   ?artist .\n    ?artist schema:name ?artistName .\n    ?review schema:itemReviewed ?performance .\n    ?review schema:reviewBody ?reason .\n    ?review schema:url ?url .\n}"
     }
   ],
   "persona": "Emma",

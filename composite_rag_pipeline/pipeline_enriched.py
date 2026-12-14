@@ -1,32 +1,14 @@
 #!/usr/bin/env python3
-"""
-Enriched RAG pipeline: CQ backbone + per-beat bounded graph expansion.
-
-Sits alongside pipeline_programmatic.py (KG / Hybrid) and pipeline_graph.py
-as a fully comparable 4th variant.  Uses the same planner and SPARQL
-retriever as KG mode, then enriches each beat's evidence with k-hop graph
-expansion before generation.
-
-Output artifacts — same naming convention as other variants:
-  retriever/plan_with_evidence_Enriched.json
-  generator/answers_Enriched.jsonl
-  generator/story_Enriched.md
-  generator/story_Enriched_clean.md
-  params/graph_expansion_config.json
-
-Graph expansion config knobs (all exposed as CLI flags):
-  --max_hops    k-hop depth from seed entities   (default: 1)
-  --max_nodes   max subgraph nodes per beat      (default: 50)
-  --top_k       max triples kept after ranking   (default: 20)
-"""
+"""Enriched pipeline: CQ plan + SPARQL evidence + bounded per-CQ graph expansion. See ENRICHED_PIPELINE.md."""
 from __future__ import annotations
 
 import argparse
 import copy
 import json
+from dataclasses import asdict
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 # ---- Shared planner / util infrastructure --------------------------------
 # Import from pipeline_programmatic rather than copying to avoid drift.
@@ -47,9 +29,11 @@ from pipeline_programmatic import (
 # ---- Retrieval -----------------------------------------------------------
 from retriever.retriever_local_rdflib import run as retriever_run
 from retriever.evidence_pack_builder import build_evidence_packs
+from retriever.graph_expander import ExpansionConfig
 
 # ---- Generation ----------------------------------------------------------
 from generator.generator_enriched import generate as generator_generate
+from generator.trace_report import render_trace
 
 # ---- KG loading ----------------------------------------------------------
 from rdflib import Graph
@@ -59,11 +43,15 @@ from rdflib import Graph
 # Graph expansion defaults
 # ==========================================================================
 
-DEFAULT_GRAPH_EXPANSION_CFG: Dict[str, Any] = {
-    "max_hops":  1,   # 1-hop keeps expansion local and fast
-    "max_nodes": 50,  # hard cap per beat — keeps output explainable
-    "top_k":     20,  # triples kept after degree-ranking
-}
+# Per-CQ expansion knobs live in ExpansionConfig; max_support_facts caps what each beat's prompt receives.
+DEFAULT_GRAPH_EXPANSION_CFG: Dict[str, Any] = {**asdict(ExpansionConfig()), "max_support_facts": 6}
+
+
+def load_kg(rdf_files: List[Path]) -> Graph:
+    kg = Graph()
+    for f in rdf_files:
+        kg.parse(str(f))
+    return kg
 
 
 # ==========================================================================
@@ -92,7 +80,12 @@ def run_enriched(
     run_root: Path = Path("runs"),
     run_tag: Optional[str] = None,
     persist_params: bool = False,
-) -> None:
+    variant_name: str = "Enriched",
+    log: Callable[[str], None] = print,
+    on_beat: Optional[Callable[[Dict[str, Any]], None]] = None,
+    on_evidence: Optional[Callable[[Dict[str, Any], Dict[str, Any]], None]] = None,
+    kg: Optional[Graph] = None,
+) -> Dict[str, Any]:
     """
     Execute the Enriched pipeline for one (persona, length, seed) triple.
 
@@ -102,7 +95,7 @@ def run_enriched(
     2. Retrieve – SPARQL-only, no URL enrichment
     3. Expand   – per-beat bounded k-hop graph expansion (new)
     4. Generate – two-tier prompt: primary CQ evidence + supporting graph context
-    5. Save     – all artifacts under run_root with "Enriched" suffix
+    5. Save     – all artifacts under run_root with the variant_name suffix
     """
     run_dirs = _make_run_dirs(run_root, persona, length, seed, run_tag)
     planner_dir   = run_dirs["planner"]
@@ -131,7 +124,7 @@ def run_enriched(
         out_kg_path=plan_kg_path,
         out_hy_path=plan_hy_path,
     )
-    print(f"✓ planner → {plan_kg_path}")
+    log(f"✓ planner → {plan_kg_path}")
 
     if persist_params:
         try:
@@ -148,7 +141,7 @@ def run_enriched(
     shared = retriever_cfg.get("shared", {})
     kgc    = retriever_cfg.get("kg", {})
 
-    retr_out_path = retriever_dir / "plan_with_evidence_Enriched.json"
+    retr_out_path = retriever_dir / f"plan_with_evidence_{variant_name}.json"
 
     out_sparql = retriever_run(
         plan=plan_kg,
@@ -176,7 +169,7 @@ def run_enriched(
         max_chunks_per_url=int(shared.get("max_chunks_per_url", 8)),
         max_url_chunks_total_per_item=int(shared.get("max_url_chunks_total_per_item", 20)),
     )
-    print(f"✓ retriever (SPARQL) → {len(out_sparql.get('items', []))} items")
+    log(f"✓ retriever (SPARQL) → {len(out_sparql.get('items', []))} items")
 
     # ------------------------------------------------------------------
     # 3) Per-beat graph expansion
@@ -184,44 +177,50 @@ def run_enriched(
     #    expansion_trace.  The KG is already loaded by the retriever
     #    but not passed back, so we reload it here (typically < 1 s).
     # ------------------------------------------------------------------
-    print("[Enriched] Loading KG for graph expansion...")
-    kg = Graph()
-    for f in rdf_files:
-        kg.parse(str(f))
-    print(f"[Enriched] KG loaded: {len(kg)} triples")
+    if kg is None:
+        log(f"[{variant_name}] Loading KG for graph expansion...")
+        kg = load_kg(rdf_files)
+    log(f"[{variant_name}] KG loaded: {len(kg)} triples")
 
     enriched_evidence = build_evidence_packs(
         out_sparql,
         kg,
-        max_hops=int(graph_expansion_cfg.get("max_hops",  1)),
-        max_nodes=int(graph_expansion_cfg.get("max_nodes", 50)),
-        top_k=int(graph_expansion_cfg.get("top_k",     20)),
+        expansion_cfg=graph_expansion_cfg,
+        persona=persona,
+        bindings=retriever_params,
+        question_params=generator_params,
     )
 
     write_json(retr_out_path, enriched_evidence)
-    print(f"✓ evidence packs (enriched) → {retr_out_path}")
+    write_json(retriever_dir / f"evidence_packs_{variant_name}.json",
+               [it["evidence_pack"] for it in enriched_evidence.get("items", [])])
+    write_json(params_dir / "graph_expansion_config.json", graph_expansion_cfg)
+    log(f"✓ evidence packs (enriched) → {retr_out_path}")
+
+    if on_evidence:
+        on_evidence(plan_kg, enriched_evidence)
 
     # Summary of expansion coverage
     items = enriched_evidence.get("items", [])
     seeded   = sum(1 for it in items if it.get("expansion_trace", {}).get("seeds"))
     expanded = sum(len(it.get("expanded_rows", [])) for it in items)
-    print(f"[Enriched] Seed coverage: {seeded}/{len(items)} items had seeds; "
+    log(f"[{variant_name}] Seed coverage: {seeded}/{len(items)} items had seeds; "
           f"{expanded} expansion triples total")
 
     # ------------------------------------------------------------------
     # 4) Generation — two-tier prompt (primary CQ + supporting graph)
     # ------------------------------------------------------------------
     gc = generator_cfg
-    story_path       = generator_dir / "story_Enriched.md"
-    story_clean_path = generator_dir / "story_Enriched_clean.md"
-    answers_path     = generator_dir / "answers_Enriched.jsonl"
+    story_path       = generator_dir / f"story_{variant_name}.md"
+    story_clean_path = generator_dir / f"story_{variant_name}_clean.md"
+    answers_path     = generator_dir / f"answers_{variant_name}.jsonl"
     claims_path      = (
-        generator_dir / "claims_Enriched.jsonl"
+        generator_dir / f"claims_{variant_name}.jsonl"
         if gc.get("make_claims", True) else None
     )
 
     story_md, answers = generator_generate(
-        mode="Enriched",
+        mode=variant_name,
         plan=plan_kg,
         plan_with_evidence=enriched_evidence,
         params=generator_params,
@@ -229,20 +228,27 @@ def run_enriched(
         llm_model=gc.get("llm_model", "llama3.1-128k"),
         ollama_num_ctx=gc.get("ollama_num_ctx"),
         max_facts_per_beat=int(gc.get("max_facts_per_beat", 12)),
-        max_expanded_facts=int(graph_expansion_cfg.get("top_k", 20)),
+        max_expanded_facts=int(graph_expansion_cfg.get("max_support_facts", 6)),
         context_budget_chars=int(gc.get("context_budget_chars", 50000)),
         enforce_citation_each_sentence=False,
         citation_style=gc.get("citation_style", "cqid"),
         claims_out=str(claims_path) if claims_path else None,
         story_clean_out=str(story_clean_path),
         run_id=slug(persona) + "-" + slug(length) + "-" + str(seed) + "-enriched",
+        on_beat=on_beat,
     )
 
     story_path.write_text(story_md, encoding="utf-8")
     write_jsonl(answers_path, answers)
-    print(f"✓ generator Enriched → {story_path} (+ clean {story_clean_path})")
+    log(f"✓ generator {variant_name} → {story_path} (+ clean {story_clean_path})")
+
+    trace_path = generator_dir / f"trace_{variant_name}.md"
+    trace_path.write_text(render_trace(answers, enriched_evidence, graph_expansion_cfg), encoding="utf-8")
+    log(f"✓ trace → {trace_path}")
     if claims_path:
-        print(f"✓ claims Enriched → {claims_path}")
+        log(f"✓ claims {variant_name} → {claims_path}")
+    return {"run_dir": str(run_dirs["run"]), "story_md": story_md, "answers": answers,
+            "plan": plan_kg, "evidence": enriched_evidence}
 
 
 # ==========================================================================
@@ -279,7 +285,8 @@ def cli() -> None:
     ap.add_argument("--retriever_params_json", default=None)
 
     # LLM
-    ap.add_argument("--llm_provider",   default=None, choices=["ollama", "gemini"])
+    ap.add_argument("--llm_provider",   default=None, choices=["ollama", "gemini", "none"],
+                    help="'none' = dry run: build evidence packs, prompts and trace without calling an LLM")
     ap.add_argument("--llm_model",      default=None)
     ap.add_argument("--ollama_num_ctx", type=int, default=None)
 
@@ -288,13 +295,24 @@ def cli() -> None:
     ap.add_argument("--context_budget_chars", type=int, default=None)
     ap.add_argument("--citation_style",       choices=["numeric", "cqid"], default=None)
 
-    # Graph expansion knobs
-    ap.add_argument("--max_hops",  type=int, default=1,
-                    help="K-hop depth for graph expansion (default: 1)")
-    ap.add_argument("--max_nodes", type=int, default=50,
-                    help="Max nodes in expanded subgraph per beat (default: 50)")
-    ap.add_argument("--top_k",     type=int, default=20,
-                    help="Max triples kept after degree-ranking (default: 20)")
+    # Graph expansion knobs (defaults come from ExpansionConfig)
+    d = DEFAULT_GRAPH_EXPANSION_CFG
+    ap.add_argument("--max_hops", type=int, default=d["max_hops"],
+                    help="Hop depth from seed entities; 0 = CQ-only ablation with the same prompt")
+    ap.add_argument("--top_k", type=int, default=d["top_k"], help="Facts kept per CQ after ranking")
+    ap.add_argument("--max_nodes", type=int, default=d["max_nodes"], help="Node cap per CQ expansion")
+    ap.add_argument("--max_neighbors_per_node", type=int, default=d["max_neighbors_per_node"],
+                    help="Fan-out cap when stepping to the next hop")
+    ap.add_argument("--max_support_facts", type=int, default=d["max_support_facts"],
+                    help="Supporting facts sent to the LLM per beat (round-robin across the beat's CQs)")
+    ap.add_argument("--include_predicates", nargs="*", default=None,
+                    help="Only follow these predicate local names (e.g. performer location songPerformed)")
+    ap.add_argument("--exclude_predicates", nargs="*", default=None,
+                    help="Extra predicate local names to skip, on top of the built-in excludes")
+    ap.add_argument("--variant_name", default="Enriched",
+                    help="Artifact suffix and eval pattern name, e.g. CQOnly for the --max_hops 0 ablation")
+    ap.add_argument("--seed_sources", nargs="+", default=d["seed_sources"],
+                    choices=["row_uri", "label_match", "cq_binding"])
 
     # Planner
     ap.add_argument("--use_external_planner",    action=Boolean, default=True)
@@ -325,10 +343,12 @@ def cli() -> None:
     if args.context_budget_chars:   gcfg["context_budget_chars"] = args.context_budget_chars
     if args.citation_style:         gcfg["citation_style"]       = args.citation_style
 
-    # Graph expansion — always taken from CLI
-    graph_expansion_cfg["max_hops"]  = args.max_hops
-    graph_expansion_cfg["max_nodes"] = args.max_nodes
-    graph_expansion_cfg["top_k"]     = args.top_k
+    for k in ("max_hops", "top_k", "max_nodes", "max_neighbors_per_node", "max_support_facts",
+              "include_predicates", "seed_sources"):
+        graph_expansion_cfg[k] = getattr(args, k)
+    if args.exclude_predicates:
+        graph_expansion_cfg["exclude_predicates"] = graph_expansion_cfg["exclude_predicates"] + args.exclude_predicates
+    graph_expansion_cfg["variant"] = "CQ-only" if args.max_hops <= 0 else "CQ+graph"
 
     run_enriched(
         kg_meta=args.kg_meta,
@@ -351,6 +371,7 @@ def cli() -> None:
         run_root=Path(args.run_root),
         run_tag=args.run_tag,
         persist_params=args.persist_params,
+        variant_name=args.variant_name,
     )
 
 
