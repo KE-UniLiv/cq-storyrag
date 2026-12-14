@@ -829,6 +829,13 @@ def git_commit_short() -> str | None:
 def log_prompt(record: Dict[str, Any], out_path: str | Path = "outputs/prompts_log.jsonl") -> None:
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
+    # Keep one previous file once the log passes PROMPT_LOG_MAX_MB (default 50), so it can't grow forever.
+    max_bytes = float(os.getenv("PROMPT_LOG_MAX_MB", "50")) * 1e6
+    try:
+        if p.exists() and p.stat().st_size > max_bytes:
+            p.replace(p.with_name(p.name + ".1"))
+    except OSError:
+        pass  # another writer rotated it first
     with p.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 

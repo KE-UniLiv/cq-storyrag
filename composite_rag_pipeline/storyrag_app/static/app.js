@@ -8,6 +8,13 @@ const api = (path) => new URL(`api/v1/${path}`, document.baseURI).toString();
 const MARKS = { rise: "↗", level: "→", fall: "↘", question: "↗?", final: "⤓" };
 const LIVE = new Set(["queued", "running"]);
 
+// The server hands a stop token to whoever starts a story; a shared link without it can watch but not stop.
+const tokenKey = (id) => `storyrag:token:${id}`;
+function saveToken(id, token) { try { if (token) localStorage.setItem(tokenKey(id), token); } catch { /* storage off */ } }
+function storyToken(id) { try { return localStorage.getItem(tokenKey(id)) || ""; } catch { return ""; } }
+function dropToken(id) { try { localStorage.removeItem(tokenKey(id)); } catch { /* storage off */ } }
+const canStop = () => LIVE.has(state.story?.status) && !!storyToken(state.story?.id);
+
 const state = { options: null, story: null, beats: [], es: null };
 
 async function getJSON(url, init) {
@@ -183,6 +190,7 @@ async function submitStory(overrides = {}) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...requestBody(), ...overrides }),
     });
+    saveToken(story.id, story.token);
     narrator.userStopped = false;
     go(`s/${story.id}`);
   } catch (e) {
@@ -293,7 +301,7 @@ function renderSnapshot(story) {
   if (story.status === "queued") showQueue({ position: story.queue_position || 1, running: 1 });
   else if (story.status === "running") setProgress(story.stage || "plan", story.message || "Working");
   else finish(story.status, story.error || story.message, { quiet: story.status === "done" });
-  $("#cancel").hidden = !LIVE.has(story.status);
+  $("#cancel").hidden = !canStop();
   narrator.update();
 }
 
@@ -306,7 +314,7 @@ function showQueue(d) {
 function setProgress(stage, message) {
   $("#progress").hidden = false;
   $("#progress").classList.remove("is-failed");
-  $("#cancel").hidden = !LIVE.has(state.story?.status);
+  $("#cancel").hidden = !canStop();
   const order = ["plan", "retrieve", "write"];
   const idx = order.indexOf(stage === "narrate" ? "write" : stage);
   $$(".steps li").forEach((li, i) => {
@@ -320,6 +328,7 @@ function setProgress(stage, message) {
 function finish(status, message, { quiet = false } = {}) {
   closeStream();
   state.story.status = status;
+  dropToken(state.story.id);
   $("#cancel").hidden = true;
   $$(".beat.is-pending").forEach((el) => el.remove());
   $$(".running-order li.is-pending").forEach((li) => {
@@ -360,13 +369,14 @@ async function freshSet() {
   buttons.forEach((b) => (b.disabled = true));
   $("#story-msg").textContent = "";
   try {
-    if (LIVE.has(state.story?.status)) {
-      // Leaving a story that's still being written: stop it rather than let it use up the model quota.
-      await fetch(api(`stories/${state.story.id}`), { method: "DELETE" }).catch(() => {});
+    if (canStop()) {
+      // Leaving our own story while it's still being written: stop it rather than let it use up the model quota.
+      await fetch(api(`stories/${state.story.id}`), { method: "DELETE", headers: { "X-Story-Token": storyToken(state.story.id) } }).catch(() => {});
     }
     const next = await getJSON(api("stories"), {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
+    saveToken(next.id, next.token);
     narrator.userStopped = false;
     go(`s/${next.id}`);
   } catch (e) {
@@ -387,7 +397,7 @@ function onKey(e) {
 
 async function cancelStory() {
   $("#cancel").disabled = true;
-  try { await getJSON(api(`stories/${state.story.id}`), { method: "DELETE" }); }
+  try { await getJSON(api(`stories/${state.story.id}`), { method: "DELETE", headers: { "X-Story-Token": storyToken(state.story.id) } }); }
   catch (e) { $("#progress-msg").textContent = e.message; }
   finally { $("#cancel").disabled = false; }
 }

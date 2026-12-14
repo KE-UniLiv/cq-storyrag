@@ -66,7 +66,7 @@ def _generate_featured(settings: Settings, store, args: argparse.Namespace) -> N
     settings.rate_limit_per_hour = 0
     settings.max_queue = 10_000
     engine = StoryEngine(settings)
-    jobs = JobManager(engine, store, settings)
+    jobs = JobManager(engine, store, settings, recover=False)
     submitted = []
     for persona in args.personas:
         for length in args.lengths:

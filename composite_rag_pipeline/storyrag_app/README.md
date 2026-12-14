@@ -82,6 +82,10 @@ STORYRAG_TRUST_PROXY=1
 
 Served at the root of its own (sub)domain, leave `STORYRAG_ROOT_PATH` unset.
 
+With `STORYRAG_TRUST_PROXY=1` the app takes the visitor's address from the **last** `X-Forwarded-For`
+entry, the one your proxy added; earlier entries come from the visitor and are ignored. That assumes
+exactly one proxy in front of the app, as above.
+
 ### Without Docker
 
 Any Python 3.10+ works. Run `python -m storyrag_app serve` from `composite_rag_pipeline/`, for example
@@ -107,11 +111,12 @@ stories at once, raise `STORYRAG_WORKERS` rather than starting more processes.
 | `STORYRAG_MAX_QUEUE` | `20` | Waiting stories before new requests get 503 |
 | `STORYRAG_RATE_LIMIT_PER_HOUR` | `12` | New stories per visitor address per hour; `0` turns it off |
 | `STORYRAG_LIST_RECENT` | `1` | Show everyone's recent stories in the gallery |
-| `STORYRAG_TRUST_PROXY` | `0` | Take the visitor address from `X-Forwarded-For` |
+| `STORYRAG_TRUST_PROXY` | `0` | Take the visitor address from the last `X-Forwarded-For` entry (one proxy in front) |
 | `STORYRAG_ROOT_PATH` | none | Sub-path the proxy serves the app under, e.g. `/storyrag` |
 | `STORYRAG_STORIES_DIR` | `runs/app` (`/data/stories` in Docker) | Where stories are saved |
 | `STORYRAG_FEATURED_FILE` | `<stories_dir>/featured.json` | The featured list |
 | `STORYRAG_KG_FILES` | `data/liveaid_instances_master.ttl` | Comma-separated RDF files |
+| `PROMPT_LOG_MAX_MB` | `50` | Size at which `outputs/prompts_log.jsonl` is rotated to `.1` (one old file kept) |
 
 ## API
 
@@ -121,11 +126,11 @@ Base path `/api/v1`. The full schema is at `/api/docs`.
 |---|---|
 | `GET /health` | Status, whether the model is configured, queue size |
 | `GET /options` | Personas, lengths (with beats per persona), variants, models, defaults, limits |
-| `POST /stories` | Start a story. Returns `202` with its `id` and queue position |
+| `POST /stories` | Start a story. Returns `202` with its `id`, queue position and a stop `token` |
 | `GET /stories?featured=true&limit=24` | Finished stories, newest first (or the featured list) |
 | `GET /stories/{id}` | The story so far: status, plan, beats with evidence and prosody |
 | `GET /stories/{id}/events` | Live updates as Server-Sent Events |
-| `DELETE /stories/{id}` | Stop a queued or running story; beats written so far are kept |
+| `DELETE /stories/{id}` | Stop a queued or running story (header `X-Story-Token`: the token from `POST`); beats written so far are kept |
 | `GET /stories/{id}/markdown`, `/ssml` | Exports |
 | `POST /prosody` | `{"text": ...}` to a prosody plan (clauses, contours, pauses, SSML) |
 
@@ -136,6 +141,9 @@ curl -s -X POST localhost:8765/api/v1/stories -H 'Content-Type: application/json
 
 # follow it live
 curl -N localhost:8765/api/v1/stories/s_0123456789/events
+
+# stop it (only with the token the POST returned)
+curl -X DELETE -H 'X-Story-Token: <token>' localhost:8765/api/v1/stories/s_0123456789
 ```
 
 Request fields: `persona` (`Emma`, `Luca`), `length` (`Short`, `Medium`, `Long`), `variant`
@@ -147,8 +155,9 @@ or reconnects needs nothing else. After that come `queued` (`position`), `starte
 (`stage`: `plan`, `retrieve`, `write`, `narrate`; `message`), `plan` (beat titles and CQ ids),
 one `beat` per beat, and finally `done`, `error` or `cancelled`.
 
-Errors: `400` for an invalid request, `429` (with `Retry-After`) for the rate limit, `503` when the
-queue is full or the model isn't configured.
+Errors: `400` for an invalid request, `403` for a stop without the story's token, `429` (with
+`Retry-After`) for the rate limit, and `503` when the queue is full or the model isn't configured. A
+request refused because the queue is full doesn't count towards the rate limit.
 
 ## Featured stories
 

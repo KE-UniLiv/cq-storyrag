@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import secrets
 import threading
 import time
 import traceback
@@ -40,6 +41,7 @@ class Job:
         self.choice = choice
         self.client = client
         self.cancel = threading.Event()
+        self.token = secrets.token_urlsafe(16)  # proves who started it; never saved with the story
         self.cond = threading.Condition()
         self.events: List[Dict[str, Any]] = []
         self.story: Dict[str, Any] = {
@@ -99,7 +101,7 @@ class Job:
 
 
 class JobManager:
-    def __init__(self, engine: StoryEngine, store: StoryStore, settings: Settings):
+    def __init__(self, engine: StoryEngine, store: StoryStore, settings: Settings, recover: bool = True):
         self.engine = engine
         self.store = store
         self.settings = settings
@@ -108,7 +110,8 @@ class JobManager:
         self._pending: Deque[Job] = deque()
         self._running: Dict[str, Job] = {}
         self._jobs: "OrderedDict[str, Job]" = OrderedDict()
-        self._mark_interrupted()
+        if recover:  # only the server does this; a CLI run beside it must not touch the server's live stories
+            self._mark_interrupted()
         for i in range(settings.workers):
             threading.Thread(target=self._worker, name=f"story-worker-{i}", daemon=True).start()
 
@@ -120,9 +123,9 @@ class JobManager:
             job = Job(new_story_id(), req, choice, client)
             self._jobs[job.id] = job
             self._pending.append(job)
-            position = len(self._pending)
+            # Sent before the lock is released, so no worker can send 'started' ahead of it.
+            job.emit("queued", {"position": len(self._pending), "running": len(self._running)})
             self._work.notify()
-        job.emit("queued", {"position": position, "running": len(self._running)})
         return job
 
     def get(self, story_id: str) -> Optional[Job]:

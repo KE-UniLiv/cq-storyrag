@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 import threading
 import time
 from collections import defaultdict, deque
@@ -61,6 +62,13 @@ class RateLimiter:
             q.append(now)
             return None
 
+    def undo(self, key: str) -> None:
+        """Give back the slot just recorded (for a request that was refused after all)."""
+        with self._lock:
+            q = self._hits.get(key)
+            if q:
+                q.pop()
+
 
 def sse(event: str, data: Any, seq: Optional[int] = None) -> str:
     head = f"id: {seq}\n" if seq is not None else ""
@@ -104,10 +112,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     api = APIRouter(prefix="/api/v1")
 
     def client_key(request: Request) -> str:
+        # Behind the trusted proxy, the LAST X-Forwarded-For entry is the address that proxy saw.
+        # Earlier entries come from the visitor's own request and can be faked, so they're never used.
         if settings.trust_proxy_headers:
             fwd = request.headers.get("x-forwarded-for")
             if fwd:
-                return fwd.split(",")[0].strip()
+                return fwd.split(",")[-1].strip()
         return request.client.host if request.client else "unknown"
 
     def find_story(story_id: str) -> Dict[str, Any]:
@@ -143,19 +153,22 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         reason = settings.llm_ready(choice)
         if reason:
             raise HTTPException(503, f"{choice.label} is not available: {reason}")
-        wait = limiter.check(client_key(request))
+        key = client_key(request)
+        wait = limiter.check(key)
         if wait is not None:
             raise HTTPException(429, f"Story limit reached ({settings.rate_limit_per_hour} per hour). "
                                      f"Try again in {max(1, wait // 60)} min, or replay a saved story.",
                                 headers={"Retry-After": str(wait)})
         try:
-            job = jobs.submit(req, choice, client_key(request))
+            job = jobs.submit(req, choice, key)
         except QueueFull:
+            limiter.undo(key)  # a refused request doesn't use up the visitor's hourly allowance
             raise HTTPException(503, "Too many stories are waiting. Try again in a minute.", headers={"Retry-After": "60"})
         story, _ = job.snapshot()
         base = f"{request.scope.get('root_path', '')}/api/v1/stories/{job.id}"
         response.headers["Location"] = base
-        return {"id": job.id, "status": story["status"], "queue_position": story["queue_position"],
+        # `token` lets the caller (and only the caller) stop the story: DELETE with header X-Story-Token.
+        return {"id": job.id, "token": job.token, "status": story["status"], "queue_position": story["queue_position"],
                 "request": story["request"], "links": {"self": base, "events": f"{base}/events"}}
 
     @api.get("/stories", tags=["stories"])
@@ -170,8 +183,12 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         return find_story(story_id)
 
     @api.delete("/stories/{story_id}", tags=["stories"])
-    def cancel_story(story_id: str):
+    def cancel_story(story_id: str, request: Request):
         find_story(story_id)
+        job = jobs.get(story_id)
+        token = request.headers.get("x-story-token", "")
+        if job and not job.finished and not secrets.compare_digest(token.encode(), job.token.encode()):
+            raise HTTPException(403, "Only the browser or client that started this story can stop it.")
         if not jobs.cancel(story_id):
             raise HTTPException(409, "Story has already finished")
         return {"id": story_id, "cancelling": True}

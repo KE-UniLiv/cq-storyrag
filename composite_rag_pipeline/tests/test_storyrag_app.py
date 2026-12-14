@@ -136,7 +136,9 @@ def test_queue_and_cancel(tmp_path):
         second = c.post("/api/v1/stories", json={"length": "Short"}).json()
         time.sleep(0.2)
         assert c.get(f"/api/v1/stories/{second['id']}").json()["queue_position"] == 1
-        assert c.delete(f"/api/v1/stories/{second['id']}").status_code == 200
+        assert c.delete(f"/api/v1/stories/{second['id']}").status_code == 403  # no token: watchers can't stop it
+        assert c.delete(f"/api/v1/stories/{second['id']}", headers={"X-Story-Token": "wrong"}).status_code == 403
+        assert c.delete(f"/api/v1/stories/{second['id']}", headers={"X-Story-Token": second["token"]}).status_code == 200
         assert c.get(f"/api/v1/stories/{second['id']}").json()["status"] == "cancelled"
         release.set()
         assert wait_done(c, first["id"])["status"] == "done"
@@ -192,3 +194,82 @@ def test_ui_served_with_base_href(tmp_path):
         assert '<base href="/storyrag/">' in html
         assert c.get("/s/s_abcdef1234").status_code == 200
         assert c.get("/static/app.js").status_code == 200
+
+
+def slow_app(settings):
+    """An app whose stories wait on an event before running, to hold the queue in a known state."""
+    app = create_app(settings)
+    release = threading.Event()
+    real_run = app.state.engine.run
+
+    def slow_run(req, choice, run_dir, emit, cancelled=None):
+        release.wait(10)
+        return real_run(req, choice, run_dir, emit, cancelled)
+
+    app.state.engine.run = slow_run
+    return app, release
+
+
+def test_rate_limit_uses_the_proxy_reported_address(tmp_path):
+    s = make_settings(tmp_path, rate_limit_per_hour=1, trust_proxy_headers=True)
+    with TestClient(create_app(s)) as c:
+        # nginx appends the address it saw; whatever the visitor put first must not count as a new visitor
+        codes = [c.post("/api/v1/stories", json={"length": "Short"},
+                        headers={"X-Forwarded-For": f"10.0.0.{i}, 203.0.113.7"}).status_code for i in range(3)]
+        assert codes == [202, 429, 429]
+        other = c.post("/api/v1/stories", json={"length": "Short"}, headers={"X-Forwarded-For": "198.51.100.9"})
+        assert other.status_code == 202
+
+
+def test_full_queue_does_not_use_up_the_rate_limit(tmp_path):
+    app, release = slow_app(make_settings(tmp_path, workers=1, max_queue=1, rate_limit_per_hour=3))
+    with TestClient(app) as c:
+        first = c.post("/api/v1/stories", json={"length": "Short"})
+        time.sleep(0.2)  # the worker has taken it
+        second = c.post("/api/v1/stories", json={"length": "Short"})
+        full = c.post("/api/v1/stories", json={"length": "Short"})
+        assert [first.status_code, second.status_code, full.status_code] == [202, 202, 503]
+        release.set()
+        wait_done(c, first.json()["id"]); wait_done(c, second.json()["id"])
+        assert c.post("/api/v1/stories", json={"length": "Short"}).status_code == 202  # 3rd of 3, not refused
+
+
+def test_queued_is_always_the_first_event(client):
+    jobs = client.app.state.jobs
+    for _ in range(10):
+        sid = client.post("/api/v1/stories", json={"length": "Short"}).json()["id"]
+        wait_done(client, sid)
+        events = [e["event"] for e in jobs.get(sid).events]
+        assert events[:2] == ["queued", "started"], events[:3]
+
+
+def test_token_never_saved_with_the_story(client):
+    body = client.post("/api/v1/stories", json={"length": "Short"}).json()
+    assert len(body["token"]) >= 16
+    story = wait_done(client, body["id"])
+    assert body["token"] not in json.dumps(story)
+
+
+def test_cli_run_leaves_the_servers_live_stories_alone(tmp_path):
+    from storyrag_app.engine import StoryEngine
+    from storyrag_app.jobs import JobManager
+    from storyrag_app.store import StoryStore
+
+    s = make_settings(tmp_path)
+    store = StoryStore(s.stories_dir, s.featured_path)
+    store.save({"id": "s_live000001", "status": "running", "beats": []})
+    JobManager(StoryEngine(s), store, s, recover=False)   # what `featured generate` builds
+    assert store.load("s_live000001")["status"] == "running"
+    JobManager(StoryEngine(s), store, s)                 # a server starting after a crash
+    assert store.load("s_live000001")["status"] == "failed"
+
+
+def test_prompt_log_rotates(tmp_path, monkeypatch):
+    import generator.generator_dual as gd
+
+    monkeypatch.setenv("PROMPT_LOG_MAX_MB", "0.0001")  # 100 bytes
+    log = tmp_path / "prompts_log.jsonl"
+    for i in range(5):
+        gd.log_prompt({"i": i, "prompt": "x" * 80}, log)
+    assert log.exists() and log.with_name(log.name + ".1").exists()
+    assert log.stat().st_size < 400
